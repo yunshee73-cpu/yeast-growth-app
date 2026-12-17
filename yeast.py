@@ -144,19 +144,30 @@ def gompertz(t, A, mu, lam):
     return A * np.exp(-np.exp(mu * np.e / A * (lam - t) + 1))
 
 
-def fit_gompertz(t, y):
+def fit_gompertz(t, y, a_max=5.0, mu_max=1.0):
+    """측정값에 곰페르츠 곡선을 맞춥니다 (AI 아님, 그냥 계산)."""
     t, y = np.asarray(t, float), np.asarray(y, float)
     m = ~np.isnan(y)
     if m.sum() < 4:
         return None
     t, y = t[m], y[m] - y[m][0]
     try:
-        p, _ = curve_fit(gompertz, t, y, p0=[max(y.max(), .1), .3, .2],
-                         bounds=([1e-3, 1e-3, 0], [5, 1.0, 3]), maxfev=50000)
+        p, _ = curve_fit(gompertz, t, y, p0=[max(y.max(), a_max * 0.2), mu_max * 0.3, .2],
+                         bounds=([1e-6, 1e-6, 0], [a_max, mu_max, 5]), maxfev=60000)
     except Exception:
         return None
     r2 = 1 - ((y - gompertz(t, *p)) ** 2).sum() / max(((y - y.mean()) ** 2).sum(), 1e-9)
     return {"A": p[0], "mu": p[1], "lam": p[2], "r2": r2}
+
+
+def fit_gas_curve(d):
+    """발효 가스 지표 자체에 곡선을 맞춥니다 — AI 파일이 필요 없습니다."""
+    y = d["gas_change"].astype(float)
+    if y.notna().sum() < 4:
+        return None
+    top = max(float(y.max()), 1.0)
+    dur = max(float(d["time_h"].max()), 1.0)
+    return fit_gompertz(d["time_h"], y, a_max=top * 2, mu_max=top / dur * 6)
 
 
 # ══════════════════════════════════════════════════════════
@@ -734,15 +745,29 @@ def page_data():
 def page_growth():
     style()
     st.title("성장곡선")
-    st.caption("분광광도계 없이, 실험에서 잰 발효 가스값으로 성장곡선을 그립니다.")
+    st.caption("실험에서 잰 발효 가스값으로 성장곡선을 그립니다. 두 가지 방법을 나란히 보여줘요.")
+
     model = get_model()
     t_meas = float(model.get("t_measured", 4))
 
     ex = experiments()
-    choices = {"직접 입력": None}
+    choices = {"직접 입력 (가스값 하나만)": None}
     for _, e in ex.iterrows():
         choices[f"{e['id']} · 포도당 {e['glucose_g']:g}g"] = e["id"]
-    eid = choices[st.selectbox("불러오기", list(choices), index=1 if len(choices) > 1 else 0)]
+    names = list(choices)
+    best = 0
+    if len(names) > 1:
+        rises = {}
+        for nm, i in choices.items():
+            if i is None:
+                continue
+            r = get_run(i)
+            if r is not None and not r.empty:
+                rises[nm] = float(process_run(r)["gas_change"].max())
+        if rises:
+            best = names.index(max(rises, key=rises.get))
+    pickname = st.selectbox("불러오기", names, index=best)
+    eid = choices[pickname]
 
     glu_d, rise_d, temp_d, run = 2.0, 100.0, TARGET_TEMP, None
     if eid:
@@ -756,33 +781,112 @@ def page_growth():
 
     c1, c2, c3 = st.columns(3)
     glucose = c1.number_input("포도당 (g / 물 100 mL)", 0.0, 50.0, glu_d, 0.5, format="%g")
-    use_gas = c2.toggle("가스 센서 값 쓰기", value=True)
-    rise = c2.number_input("가스값 증가량 (1.5시간째)", -500.0, 2000.0, rise_d, 1.0,
-                           format="%g", disabled=not use_gas)
+    rise = c2.number_input("가스값 증가량 (1.5시간째)", -500.0, 2000.0, rise_d, 1.0, format="%g")
     temp = c3.number_input("실험 중 평균 온도 (℃)", 0.0, 60.0, round(temp_d, 1), 0.1, format="%g")
+    st.caption("OD는 넣지 않습니다. 실험에서는 재지 않는 값이에요.")
 
-    st.caption(f"사용 중인 모델: **{'예시 모델' if model.get('is_example') else 'yeast_model.json'}**"
-               "  ·  OD는 넣지 않습니다. 실험에서는 재지 않는 값이에요.")
-    if model.get("is_example"):
-        st.warning("지금은 **예시 모델**입니다. 코랩에서 만든 `yeast_model.json` 을 `app.py` 옆에 두면 그 모델을 씁니다.")
+    if st.button("성장곡선 그리기", type="primary", width="stretch"):
+        st.session_state["drew"] = {"eid": eid, "name": pickname, "glucose": glucose,
+                                    "rise": rise, "temp": temp}
+    drew = st.session_state.get("drew")
+    if not drew:
+        st.info("값을 확인하고 **성장곡선 그리기** 를 누르세요.")
+        return
+    if drew["eid"] != eid:
+        st.caption(f"지금 보이는 결과는 **{drew['name']}** 입니다. 바꾸려면 버튼을 다시 누르세요.")
+    glucose, rise, temp = drew["glucose"], drew["rise"], drew["temp"]
+    run2 = process_run(get_run(drew["eid"])) if drew["eid"] else None
 
     st.divider()
-    p = predict(model, glucose, rise if use_gas else None)
-    st.subheader("AI가 추정한 곡선")
+
+    # ── ① 계산으로 그린 곡선 (AI 없음) ───────────────────
+    st.subheader("① 계산으로 그린 곡선")
+    st.caption("잰 발효 가스값에 곰페르츠 식을 직접 맞췄습니다. **AI를 쓰지 않아요.**")
+    top = float(run2["gas_change"].max()) if run2 is not None else 0.0
+    flat = run2 is not None and top < 20
+    gfit = None if flat else (fit_gas_curve(run2) if run2 is not None else None)
+    if flat:
+        st.info(f"**가스값이 거의 안 올랐어요** (가장 많이 올랐을 때 {top:+.0f}). "
+                "포도당을 안 넣은 대조군이거나, 발효가 일어나지 않은 실험이에요. "
+                "올라가는 곡선이 없으니 맞출 곡선도 없습니다. **포도당을 넣은 비커**를 골라 보세요.")
+    elif gfit is None:
+        st.info("이 곡선은 **불러오기로 실험을 고른 경우**에만 그려져요. "
+                "가스값이 4개 이상 있어야 곡선을 맞출 수 있습니다.")
+    else:
+        ts = np.linspace(0, max(8.0, t_meas + 2), 160)
+        yc = gompertz(ts, gfit["A"], gfit["mu"], gfit["lam"])
+        f1 = go.Figure()
+        solid = ts <= t_meas
+        f1.add_trace(go.Scatter(x=ts[solid], y=yc[solid], mode="lines", name="계산으로 그린 곡선",
+                                line=dict(color=TEAL, width=3)))
+        f1.add_trace(go.Scatter(x=ts[~solid], y=yc[~solid], mode="lines",
+                                name="실험으로 확인 안 한 구간",
+                                line=dict(color=TEAL, width=2, dash="dot")))
+        f1.add_trace(go.Scatter(x=run2["time_h"], y=run2["gas_change"], mode="markers",
+                                name="잰 가스값", marker=dict(color=TEAL, size=9, symbol="circle-open")))
+        st.plotly_chart(style_fig(f1, ytitle=GAS_AXIS), width="stretch")
+        a, b, c = st.columns(3)
+        a.metric("최대 증가량 A", f"{gfit['A']:.0f}", help="센서값 단위")
+        b.metric("최대 속도 µ", f"{gfit['mu']:.0f}", help="센서값 / 시간")
+        c.metric("지연기 λ", f"{gfit['lam']:.2f}", help="시간")
+        st.caption(f"곡선이 얼마나 잘 맞았나 (R²) : {gfit['r2']:.3f}")
+        if gfit["r2"] < 0.7:
+            st.warning(f"**가스값이 들쭉날쭉해서 곡선이 잘 안 맞았어요** (R² = {gfit['r2']:.2f}). "
+                       "센서를 비커 사이에서 옮길 때 회복 시간이 모자랐을 수 있어요. "
+                       "이 비커의 ① 숫자는 참고만 하세요.")
+
+    # ── ② AI가 추정한 곡선 ────────────────────────────────
+    st.divider()
+    st.subheader("② AI가 추정한 곡선")
+    st.caption(f"코랩에서 배운 모델이 **생장률(OD 기준)** 을 추정했습니다. "
+               f"사용 중인 모델: {'예시 모델' if model.get('is_example') else 'yeast_model.json'}")
+    p = predict(model, glucose, rise)
     points = None
-    if run is not None and run["od"].notna().sum() >= 2:
-        od = run[["time_h", "od"]].dropna()
+    if run2 is not None and run2["od"].notna().sum() >= 2:
+        od = run2[["time_h", "od"]].dropna()
         points = (od["time_h"].values, (od["od"] - od["od"].iloc[0]).values)
     st.plotly_chart(curve_figure(p, t_meas, max(8.0, t_meas + 2), points), width="stretch")
-
     a, b, c = st.columns(3)
-    a.metric("최대 생장량 A", f"{p['A']:.2f}")
+    a.metric("최대 생장량 A", f"{p['A']:.2f}", help="OD 증가량")
     b.metric("최대 속도 µ", f"{p['mu']:.2f}", help="OD / 시간")
     c.metric("지연기 λ", f"{p['lam']:.2f}", help="시간")
-    st.caption(f"입력에 {'포도당 + 가스값' if p['used'] == 'model2' else '포도당만'} 을 썼습니다. "
-               f"{t_meas:g}시간까지가 실선, 그 뒤 점선은 실험으로 확인하지 않은 구간이에요.")
+    if model.get("is_example"):
+        st.warning("지금은 **예시 모델**입니다. 코랩에서 만든 `yeast_model.json` 을 옆에 두면 그 모델을 씁니다.")
 
-    for m in out_of_range(model, glucose, rise if use_gas else None):
+    # ── ③ 두 곡선 비교 ───────────────────────────────────
+    if gfit:
+        st.divider()
+        st.subheader("③ 두 곡선 비교")
+        st.caption("단위가 달라서(센서값 vs OD) 각자의 최대값을 1로 맞춰 **모양만** 겹쳤습니다.")
+        ts = np.linspace(0, max(8.0, t_meas + 2), 160)
+        y1 = gompertz(ts, gfit["A"], gfit["mu"], gfit["lam"]) / max(gfit["A"], 1e-9)
+        y2 = gompertz(ts, p["A"], p["mu"], p["lam"]) / max(p["A"], 1e-9)
+        f3 = go.Figure()
+        f3.add_trace(go.Scatter(x=ts, y=y1, mode="lines", name="① 계산으로 그린 곡선",
+                                line=dict(color=TEAL, width=3)))
+        f3.add_trace(go.Scatter(x=ts, y=y2, mode="lines", name="② AI가 추정한 곡선",
+                                line=dict(color=GREEN, width=3, dash="dash")))
+        st.plotly_chart(style_fig(f3, ytitle="최대값을 1로 맞춘 값"), width="stretch")
+
+        cmp = pd.DataFrame({
+            "항목": ["지연기 λ (시간)", "최대 생장량 A", "최대 속도 µ"],
+            "① 계산": [round(gfit["lam"], 2), f"{gfit['A']:.0f} (센서값)", f"{gfit['mu']:.0f} (센서값/h)"],
+            "② AI 추정": [round(p["lam"], 2), f"{p['A']:.2f} (OD)", f"{p['mu']:.2f} (OD/h)"],
+        })
+        st.dataframe(cmp, width="stretch", hide_index=True)
+        dl = abs(gfit["lam"] - p["lam"])
+        if dl < 0.5:
+            st.success(f"**지연기가 {dl:.2f}시간 차이**밖에 안 나요. 두 방법이 비슷한 때에 "
+                       "발효·생장이 시작됐다고 보는 거예요.")
+        else:
+            st.info(f"지연기가 **{dl:.2f}시간** 차이 나요. 가스가 쌓이는 시점과 효모가 자라는 시점이 "
+                    "어긋났거나, 둘 중 하나가 잘 안 맞은 거예요.")
+        st.caption("A와 µ는 단위가 달라서 숫자를 직접 비교하면 안 돼요. 같은 단위인 **지연기 λ**만 "
+                   "곧바로 비교할 수 있습니다.")
+
+    # ── 경고 ─────────────────────────────────────────────
+    st.divider()
+    for m in out_of_range(model, glucose, rise):
         st.warning(f"**배운 범위 밖이에요** — {m}. 추정이 많이 어긋날 수 있습니다.")
     if abs(temp - TARGET_TEMP) > 2:
         worse = "작을" if temp < TARGET_TEMP else "클"
@@ -790,27 +894,27 @@ def page_growth():
                    f"이 모델은 **{TARGET_TEMP:g}℃** 를 기준으로 만들어졌는데, 이 실험의 평균 온도는 "
                    f"**{temp:.1f}℃** 였습니다. 실제 생장률은 추정값보다 {worse} 수 있어요.")
 
-    if run is not None and run["od"].notna().sum() >= 4:
-        real = fit_gompertz(run["time_h"], run["od"])
+    # ── 실측 OD 비교 (시범 실험에만) ──────────────────────
+    if run2 is not None and run2["od"].notna().sum() >= 4:
+        real = fit_gompertz(run2["time_h"], run2["od"])
         if real:
-            st.divider()
             st.subheader("실측값과 비교")
-            cmp = pd.DataFrame({"항목": ["최대 생장량 A", "최대 속도 µ", "지연기 λ"],
-                                "실측": [real["A"], real["mu"], real["lam"]],
-                                "AI 추정": [p["A"], p["mu"], p["lam"]]})
-            cmp["차이"] = (cmp["AI 추정"] - cmp["실측"]).abs()
-            st.dataframe(cmp.round(3), width="stretch", hide_index=True)
+            cmp2 = pd.DataFrame({"항목": ["최대 생장량 A", "최대 속도 µ", "지연기 λ"],
+                                 "실측": [real["A"], real["mu"], real["lam"]],
+                                 "AI 추정": [p["A"], p["mu"], p["lam"]]})
+            cmp2["차이"] = (cmp2["AI 추정"] - cmp2["실측"]).abs()
+            st.dataframe(cmp2.round(3), width="stretch", hide_index=True)
             st.info("이 비교는 **시범 실험처럼 OD를 따로 잰 경우**에만 나옵니다. "
                     "보통의 실험에서는 OD를 재지 않으니 이 표가 없어요.")
-            st.caption(f"실측 곡선이 얼마나 잘 맞았나 (R²) : {real['r2']:.3f}")
-            st.download_button("이 결과 엑셀로 내려받기",
-                               to_excel({"비교": cmp.round(4),
-                                         "측정값": run[["time_min", "gas", "gas_change", "temp_c", "od"]].round(3)}),
-                               file_name=f"{eid}_성장곡선.xlsx")
+            sheets = {"AI vs 실측": cmp2.round(4),
+                      "측정값": run2[["time_min", "gas", "gas_change", "temp_c", "od"]].round(3)}
+            if gfit:
+                sheets["두 곡선 비교"] = cmp
+            st.download_button("이 결과 엑셀로 내려받기", to_excel(sheets),
+                               file_name=f"{drew['eid']}_성장곡선.xlsx")
 
     rm = model.get("rmse", {})
     if rm:
-        st.divider()
         st.subheader("모델 정확도")
         rows = [{"입력": name, **{k: round(v, 3) for k, v in rm[key].items()}}
                 for key, name in [("model1", "포도당만"), ("model2", "포도당 + 가스값")] if key in rm]
